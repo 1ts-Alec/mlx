@@ -1,0 +1,2186 @@
+#!/usr/bin/env python3
+"""
+mlx - Ollama-like wrapper for mlx-lm and mlx-vlm
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# ── constants ────────────────────────────────────────────────────────────────
+
+HF_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
+STATE_FILE = Path.home() / ".cache" / "mlx_wrapper" / "loaded.json"
+ALIAS_FILE = Path.home() / ".cache" / "mlx_wrapper" / "aliases.json"
+TOKEN_FILE = Path.home() / ".cache" / "mlx_wrapper" / "hf_token"
+CONFIG_FILE = Path.home() / ".cache" / "mlx_wrapper" / "config.json"
+
+RESET      = "\033[0m"
+BOLD       = "\033[1m"
+DIM        = "\033[2m"
+ITALIC     = "\033[3m"
+UNDERLINE  = "\033[4m"
+STRIKE     = "\033[9m"
+CYAN       = "\033[36m"
+GREEN      = "\033[32m"
+YELLOW     = "\033[33m"
+RED        = "\033[31m"
+MAGENTA    = "\033[35m"
+BLUE       = "\033[34m"
+BG_DIM     = "\033[48;5;236m"  # subtle dark bg for code blocks
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _die(msg: str) -> None:
+    print(f"{RED}error:{RESET} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _state_load() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def _state_save(data: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(data, indent=2))
+
+
+def _find_mlx_models() -> list[dict]:
+    """Walk the HF cache and return every directory that looks like an MLX model."""
+    models = []
+    if not HF_CACHE.exists():
+        return models
+
+    for model_dir in HF_CACHE.iterdir():
+        if not model_dir.is_dir():
+            continue
+        # HF cache layout: models--<org>--<repo>/snapshots/<hash>/
+        if not model_dir.name.startswith("models--"):
+            continue
+
+        snapshots = model_dir / "snapshots"
+        if not snapshots.exists():
+            continue
+
+        for snap in snapshots.iterdir():
+            if not snap.is_dir():
+                continue
+            # Must contain model weights in safetensors format
+            weights = list(snap.glob("*.safetensors"))
+            if not weights:
+                continue
+            # Prefer directories that have config.json typical of MLX
+            config_path = snap / "config.json"
+            if not config_path.exists():
+                continue
+
+            # Reconstruct human-readable name from directory name
+            # models--org--repo  →  org/repo
+            parts = model_dir.name[len("models--"):].split("--", 1)
+            name = "/".join(parts) if len(parts) == 2 else model_dir.name
+
+            # Detect if this looks like a vision model
+            is_vlm = _is_vision_model(snap)
+
+            # Approximate size
+            size_bytes = sum(f.stat().st_size for f in weights)
+            size_str = _fmt_size(size_bytes)
+
+            models.append({
+                "name": name,
+                "path": str(snap),
+                "size": size_str,
+                "size_bytes": size_bytes,
+                "vlm": is_vlm,
+            })
+            break  # use the first (usually only) snapshot
+
+    return sorted(models, key=lambda m: m["name"].lower())
+
+
+def _is_vision_model(model_path: Path) -> bool:
+    """Heuristic: check config.json for vision-related keys."""
+    config_path = model_path / "config.json"
+    if not config_path.exists():
+        return False
+    try:
+        cfg = json.loads(config_path.read_text())
+        keys = json.dumps(cfg).lower()
+        vision_hints = [
+            "vision_tower", "vision_config", "visual_encoder",
+            "image_token", "patch_embed",
+        ]
+        return any(h in keys for h in vision_hints)
+    except Exception:
+        return False
+
+
+def _fmt_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def _aliases_load() -> dict:
+    if ALIAS_FILE.exists():
+        try:
+            return json.loads(ALIAS_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def _aliases_save(data: dict) -> None:
+    ALIAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ALIAS_FILE.write_text(json.dumps(data, indent=2))
+
+
+def _hf_token() -> str | None:
+    """Load HF token from mlx config, HF_TOKEN env var, or huggingface-cli login."""
+    # Our own config first
+    if TOKEN_FILE.exists():
+        token = TOKEN_FILE.read_text().strip()
+        if token:
+            return token
+    # Standard env var
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        return token
+    # huggingface-cli login stores token here
+    hf_token_path = Path.home() / ".cache" / "huggingface" / "token"
+    if hf_token_path.exists():
+        token = hf_token_path.read_text().strip()
+        if token:
+            return token
+    return None
+
+
+def _download_model(repo_id: str) -> None:
+    """Download a model from HuggingFace Hub."""
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        _die("huggingface_hub is not installed.\n  pip install huggingface-hub")
+
+    token = _hf_token()
+    print(f"{DIM}Downloading {repo_id}…{RESET}")
+    try:
+        snapshot_download(repo_id, token=token)
+    except Exception as e:
+        err = str(e)
+        if "401" in err or "403" in err or "gated" in err.lower():
+            _die(
+                f"access denied for '{repo_id}'.\n"
+                "  This model may require authentication. Set your HF token:\n"
+                "    mlx login <your-hf-token>\n"
+                "  Get a token at https://huggingface.co/settings/tokens"
+            )
+        _die(f"download failed: {e}")
+    print(f"{GREEN}Done.{RESET}")
+
+
+def _resolve_model(name: str, models: list[dict]) -> dict | None:
+    """Match a model by alias, exact name, or unambiguous substring."""
+    # Check aliases first
+    aliases = _aliases_load()
+    if name in aliases:
+        name = aliases[name]
+
+    exact = [m for m in models if m["name"] == name]
+    if exact:
+        return exact[0]
+    fuzzy = [m for m in models if name.lower() in m["name"].lower()]
+    if len(fuzzy) == 1:
+        return fuzzy[0]
+    if len(fuzzy) > 1:
+        print(f"{YELLOW}ambiguous:{RESET} multiple models match '{name}':")
+        for m in fuzzy:
+            print(f"  {m['name']}")
+        return None
+    return None
+
+
+def _config_load() -> dict:
+    if CONFIG_FILE.exists():
+        try:
+            return json.loads(CONFIG_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def _config_save(data: dict) -> None:
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(data, indent=2))
+
+
+def _quant_tag(name: str) -> str:
+    """Extract quantization tag from model name for display."""
+    m = re.search(r"([\d]bit|[qQ][\d]+[_K]*[_MLS]*|bf16|fp16|4bit|8bit)", name)
+    return m.group(1) if m else ""
+
+
+# ── commands ──────────────────────────────────────────────────────────────────
+
+def cmd_list(_args) -> None:
+    models = _find_mlx_models()
+    if not models:
+        print("No MLX models found in HF cache.")
+        print(f"Cache location: {HF_CACHE}")
+        return
+
+    # Build reverse alias map: model name → list of aliases
+    aliases = _aliases_load()
+    alias_map: dict[str, list[str]] = {}
+    for alias, model_name in aliases.items():
+        alias_map.setdefault(model_name, []).append(alias)
+
+    name_w = max(len(m["name"]) for m in models)
+    name_w = max(name_w, 4)
+
+    print(f"\n{BOLD}{'NAME':<{name_w}}  {'SIZE':>8}  {'TYPE':<8}{RESET}")
+    print("─" * (name_w + 22))
+    for m in models:
+        kind = f"{CYAN}vlm{RESET}" if m["vlm"] else f"{DIM}lm{RESET} "
+        alias_str = ""
+        if m["name"] in alias_map:
+            names = ", ".join(sorted(alias_map[m["name"]]))
+            alias_str = f"  {DIM}({names}){RESET}"
+        print(f"{m['name']:<{name_w}}  {m['size']:>8}  {kind}{alias_str}")
+    print()
+
+
+def cmd_ps(_args) -> None:
+    state = _state_load()
+    loaded = state.get("loaded", [])
+    if not loaded:
+        print("No models currently tracked as loaded.")
+        return
+
+    print(f"\n{BOLD}{'NAME':<50}  {'TYPE':<8}  SINCE{RESET}")
+    print("─" * 72)
+    for entry in loaded:
+        kind = f"{CYAN}vlm{RESET}" if entry.get("vlm") else f"{DIM}lm{RESET} "
+        since = entry.get("since", "unknown")
+        print(f"{entry['name']:<50}  {kind}       {since}")
+    print()
+
+
+def cmd_alias(args) -> None:
+    aliases = _aliases_load()
+
+    # No args: list all aliases
+    if args.model is None:
+        if not aliases:
+            print("No aliases defined.")
+            return
+        name_w = max(len(a) for a in aliases)
+        name_w = max(name_w, 5)
+        print(f"\n{BOLD}{'ALIAS':<{name_w}}  MODEL{RESET}")
+        print("─" * (name_w + 40))
+        for alias, model in sorted(aliases.items()):
+            print(f"{alias:<{name_w}}  {model}")
+        print()
+        return
+
+    # With --rm: remove an alias
+    if args.rm:
+        if args.model not in aliases:
+            _die(f"alias '{args.model}' not found")
+        del aliases[args.model]
+        _aliases_save(aliases)
+        print(f"Removed alias '{args.model}'")
+        return
+
+    # Must have both model and alias name to create
+    if args.alias is None:
+        _die("usage: mlx alias <model> <alias>\n  e.g. mlx alias mlx-community/Llama-3.2-3B-Instruct-4bit llama3")
+
+    model_name = args.model
+    alias_name = args.alias
+
+    # Verify the model exists
+    models = _find_mlx_models()
+    model = _resolve_model(model_name, models)
+    if model is None:
+        _die(f"model '{model_name}' not found. Run 'mlx list' to see available models.")
+
+    aliases[alias_name] = model["name"]
+    _aliases_save(aliases)
+    print(f"Aliased '{alias_name}' → {model['name']}")
+
+
+def cmd_login(args) -> None:
+    token = args.token
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(token + "\n")
+    TOKEN_FILE.chmod(0o600)
+    print(f"{GREEN}Token saved.{RESET}")
+
+
+def cmd_pull(args) -> None:
+    repo_id: str = args.model
+    # Must look like a HF repo (org/name)
+    if "/" not in repo_id:
+        _die(
+            f"'{repo_id}' doesn't look like a HuggingFace repo.\n"
+            "  Use the full repo name, e.g.: mlx pull mlx-community/Llama-3.2-3B-Instruct-4bit"
+        )
+    _download_model(repo_id)
+
+
+def cmd_rm(args) -> None:
+    model_name: str = args.model
+    models = _find_mlx_models()
+    model = _resolve_model(model_name, models)
+
+    if model is None:
+        _die(f"model '{model_name}' not found. Run 'mlx list' to see available models.")
+
+    name = model["name"]
+    size = model["size"]
+
+    if not args.force:
+        try:
+            confirm = input(f"Remove {BOLD}{name}{RESET} ({size})? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{DIM}Cancelled.{RESET}")
+            return
+        if confirm not in ("y", "yes"):
+            print(f"{DIM}Cancelled.{RESET}")
+            return
+
+    # 1. Delete the HF cache directory (models--org--repo)
+    #    model["path"] is .../models--org--repo/snapshots/<hash>
+    snap_path = Path(model["path"])
+    model_dir = snap_path.parent.parent  # up from snapshots/<hash>
+    if model_dir.exists() and model_dir.name.startswith("models--"):
+        print(f"{DIM}Deleting {model_dir}…{RESET}", flush=True)
+        try:
+            subprocess.run(["rm", "-rf", str(model_dir)], check=True)
+        except KeyboardInterrupt:
+            print(f"\n{YELLOW}Interrupted — model may be partially deleted.{RESET}")
+            return
+        print(f"{GREEN}Deleted.{RESET}")
+
+    # 2. Remove any aliases pointing to this model
+    aliases = _aliases_load()
+    removed_aliases = [a for a, m in aliases.items() if m == name]
+    for alias in removed_aliases:
+        del aliases[alias]
+    if removed_aliases:
+        _aliases_save(aliases)
+        print(f"{DIM}Removed alias(es): {', '.join(removed_aliases)}{RESET}")
+
+    # 3. Remove from loaded state
+    state = _state_load()
+    loaded = state.get("loaded", [])
+    state["loaded"] = [e for e in loaded if e["name"] != name]
+    _state_save(state)
+
+    print(f"{GREEN}Removed {name}.{RESET}")
+
+
+def cmd_run(args) -> None:
+    model_name: str = args.model
+    prompt: str | None = args.prompt
+    force_type: str | None = args.type
+    verbose: bool = args.verbose
+    thinking: bool = not args.no_think
+    max_tokens: int = args.max_tokens
+    repetition_penalty: float = args.repeat_penalty
+    repetition_context_size: int = args.repeat_context
+    temperature: float = args.temp
+
+    models = _find_mlx_models()
+    model = _resolve_model(model_name, models)
+
+    if model is None:
+        # If it looks like a HF repo (org/name), auto-download
+        if "/" in model_name:
+            _download_model(model_name)
+            models = _find_mlx_models()
+            model = _resolve_model(model_name, models)
+        if model is None:
+            _die(
+                f"model '{model_name}' not found.\n"
+                "  Run 'mlx list' to see available models, or download with:\n"
+                "    mlx pull <org/repo>"
+            )
+
+    # Determine backend: explicit --type wins, then saved override, then auto-detect
+    config = _config_load()
+    saved_type = config.get("type_overrides", {}).get(model["name"])
+
+    if force_type is not None:
+        use_vlm = force_type == "vlm"
+    elif saved_type is not None:
+        use_vlm = saved_type == "vlm"
+    elif model["vlm"]:
+        if not prompt:
+            print(
+                f"{YELLOW}note:{RESET} '{model['name']}' looks like a vision model. "
+                "Using mlx-vlm automatically. Pass --type lm to override."
+            )
+        use_vlm = True
+    else:
+        use_vlm = False
+
+    # Record in state
+    state = _state_load()
+    loaded = state.get("loaded", [])
+    already = any(e["name"] == model["name"] for e in loaded)
+    if not already:
+        loaded.append({
+            "name": model["name"],
+            "vlm": use_vlm,
+            "since": time.strftime("%Y-%m-%d %H:%M"),
+        })
+        state["loaded"] = loaded
+        _state_save(state)
+
+    if use_vlm:
+        _run_vlm(model, prompt, verbose, thinking, max_tokens, repetition_penalty, repetition_context_size, temperature)
+    else:
+        _run_lm(model, prompt, verbose, thinking, max_tokens, repetition_penalty, repetition_context_size, temperature)
+
+
+def _strip_thinking(text: str) -> tuple[str, str | None]:
+    """Separate thinking from the response text.
+
+    Handles '<think>...</think>', '[THINK]...[/THINK]', and text that starts
+    reasoning without an opening tag but closes with a think end tag.
+    """
+    # Standard: <think>...</think> or [THINK]...[/THINK]
+    m = re.match(r"(?:<think>|\[THINK\])\s*(.*?)\s*(?:</think>|\[/THINK\])\s*(.*)", text, re.DOTALL)
+    if m:
+        thinking = m.group(1).strip() or None
+        answer = m.group(2).strip()
+        return answer, thinking
+    # No opening tag but has closing tag — treat everything before it as thinking
+    m = re.match(r"(.*?)\s*(?:</think>|\[/THINK\])\s*(.*)", text, re.DOTALL)
+    if m:
+        thinking = m.group(1).strip() or None
+        answer = m.group(2).strip()
+        return answer, thinking
+    return text, None
+
+
+def _print_response(text: str, verbose: bool = False, result=None) -> None:
+    """Print a model response, rendering thinking blocks in dim italic."""
+    answer, thinking = _strip_thinking(text)
+    if thinking:
+        print(f"{DIM}{ITALIC}Thinking...\n{thinking}\n...done thinking.{RESET}\n")
+    print(answer)
+    if verbose and result is not None:
+        _print_verbose_stats(result)
+
+
+def _detect_repetition(text: str, min_block: int = 80, repeats: int = 3) -> bool:
+    """Return True if `text` contains repetitive content.
+
+    Checks two patterns:
+    1. Exact block repetition: the same block of text repeated N times at the tail
+    2. Line-level repetition: many lines appearing 3+ times (thinking spiral)
+    """
+    n = len(text)
+
+    # --- Check 1: exact block repetition at tail ---
+    max_block = n // repeats
+    if max_block >= min_block:
+        for blen in range(max_block, min_block - 1, -1):
+            candidate = text[-blen:]
+            start = n - blen * repeats
+            if start < 0:
+                continue
+            chunk = text[start:]
+            if chunk == candidate * repeats:
+                return True
+
+    # --- Check 2: line-level repetition (thinking spiral) ---
+    # If any line appears many times, or total repeated-line volume is high,
+    # the model is stuck in a loop.  Only count "long" lines (>40 chars) to
+    # avoid false positives on short structured items like "* Verdict: Incorrect."
+    lines = [ln.strip() for ln in text.split("\n") if len(ln.strip()) > 40]
+    if len(lines) >= 8:
+        from collections import Counter
+        counts = Counter(lines)
+        max_count = counts.most_common(1)[0][1]
+        # Any single line appearing 5+ times is a strong loop signal
+        if max_count >= 5:
+            return True
+        # Many lines repeated (volume check): if lines appearing 3+ times
+        # account for more than 50% of total lines, it's a loop
+        repeated_volume = sum(c for _, c in counts.items() if c >= 3)
+        if len(lines) > 0 and repeated_volume / len(lines) > 0.5:
+            return True
+
+    return False
+
+
+def _apply_chat_template(tokenizer_or_processor, messages, thinking: bool, **template_kwargs):
+    """Apply chat template with thinking support detection.
+
+    Returns (formatted_prompt, thinking_enabled) where thinking_enabled is True
+    only if the template genuinely supports and activated thinking mode.
+    """
+    # Try with enable_thinking
+    try:
+        formatted = tokenizer_or_processor.apply_chat_template(
+            messages, enable_thinking=thinking, **template_kwargs
+        )
+    except TypeError:
+        # Template doesn't accept enable_thinking at all
+        formatted = tokenizer_or_processor.apply_chat_template(
+            messages, **template_kwargs
+        )
+        return formatted, False
+
+    if not thinking:
+        # User asked --no-think.  If the template ignores the flag and
+        # always injects a think tag, strip it to try to suppress thinking.
+        stripped = formatted.rstrip()
+        for open_tag in ("<think>", "[THINK]"):
+            if stripped.endswith(open_tag):
+                try:
+                    formatted_off = tokenizer_or_processor.apply_chat_template(
+                        messages, enable_thinking=False, **template_kwargs
+                    )
+                except TypeError:
+                    formatted_off = formatted
+                if formatted == formatted_off:
+                    formatted = stripped[:-len(open_tag)]
+                break
+        return formatted, False
+
+    # Template accepted enable_thinking=True
+    stripped = formatted.rstrip()
+    if not (stripped.endswith("<think>") or stripped.endswith("[THINK]")):
+        # Template didn't inject a think tag — model doesn't use think tags
+        return formatted, False
+
+    # Prompt ends with think tag: model starts in thinking mode
+    return formatted, True
+
+
+def _find_think_close(text: str) -> tuple[int, int] | tuple[None, None]:
+    """Find the first occurrence of a thinking close tag in text.
+
+    Searches for both '</think>' and '[/THINK]'.
+    Returns (start_index, tag_length) or (None, None) if not found.
+    """
+    idx_xml = text.find("</think>")
+    idx_bracket = text.find("[/THINK]")
+    if idx_xml == -1 and idx_bracket == -1:
+        return None, None
+    if idx_xml == -1:
+        return idx_bracket, len("[/THINK]")
+    if idx_bracket == -1:
+        return idx_xml, len("</think>")
+    # Both found — use whichever comes first
+    if idx_xml <= idx_bracket:
+        return idx_xml, len("</think>")
+    return idx_bracket, len("[/THINK]")
+
+
+def _find_think_open(text: str) -> tuple[int, int] | tuple[None, None]:
+    """Find the first occurrence of a thinking open tag in text.
+
+    Searches for both '<think>' and '[THINK]'.
+    Returns (start_index, tag_length) or (None, None) if not found.
+    """
+    idx_xml = text.find("<think>")
+    idx_bracket = text.find("[THINK]")
+    if idx_xml == -1 and idx_bracket == -1:
+        return None, None
+    if idx_xml == -1:
+        return idx_bracket, len("[THINK]")
+    if idx_bracket == -1:
+        return idx_xml, len("<think>")
+    if idx_xml <= idx_bracket:
+        return idx_xml, len("<think>")
+    return idx_bracket, len("[THINK]")
+
+
+# Max close tag length across all supported formats
+_THINK_CLOSE_MAX_LEN = max(len("</think>"), len("[/THINK]"))
+
+
+def _stream_response(token_iter, verbose: bool = False, thinking: bool = False):
+    """Stream tokens from a generator, handling think blocks inline.
+
+    Supports both <think>...</think> and [THINK]...[/THINK] formats.
+
+    If thinking=True, assume the model starts in thinking mode (the open tag
+    was already part of the prompt template, so it won't appear in the output).
+
+    Returns (full_text, last_result).
+    """
+    REPETITION_CHECK_INTERVAL = 200
+
+    if thinking:
+        state = "thinking"
+        print(f"{DIM}{ITALIC}Thinking...", end="", flush=True)
+    else:
+        state = "detect"
+    buf = ""
+    full_text = ""
+    answer_text_accum = ""
+    thinking_text_accum = ""
+    last_result = None
+    last_rep_check = 0
+    thinking_tail = ""
+
+    def _flush_thinking_tail(tail):
+        if tail:
+            print(tail, end="", flush=True)
+
+    try:
+        for result in token_iter:
+            last_result = result
+            segment = result.text if hasattr(result, "text") else str(result)
+            full_text += segment
+
+            if "<|" in segment:
+                segment = re.sub(r"<\|[A-Z_]+\|>", "", segment)
+                if not segment:
+                    continue
+
+            if state == "detect":
+                buf += segment
+                # Check for opening think tag
+                open_idx, open_len = _find_think_open(buf)
+                if open_idx == 0 and open_len is not None:
+                    state = "thinking"
+                    remainder = buf[open_len:]
+                    print(f"{DIM}{ITALIC}Thinking...", end="", flush=True)
+                    if remainder:
+                        close_idx, close_len = _find_think_close(remainder)
+                        if close_idx is not None:
+                            thinking_text = remainder[:close_idx]
+                            answer_text = remainder[close_idx + close_len:]
+                            print(f"\n{thinking_text}\n...done thinking.{RESET}\n", end="", flush=True)
+                            if answer_text.lstrip():
+                                print(answer_text.lstrip(), end="", flush=True)
+                            answer_text_accum += answer_text
+                            state = "answering"
+                        else:
+                            safe = remainder[:-(_THINK_CLOSE_MAX_LEN - 1)] if len(remainder) >= _THINK_CLOSE_MAX_LEN else ""
+                            thinking_tail = remainder[len(safe):]
+                            if safe:
+                                print(f"\n{safe}", end="", flush=True)
+                            else:
+                                print("\n", end="", flush=True)
+                else:
+                    # Check for close tag without open (Qwen3.5 style)
+                    close_idx, close_len = _find_think_close(buf)
+                    if close_idx is not None:
+                        thinking_text = buf[:close_idx]
+                        answer_text = buf[close_idx + close_len:]
+                        print(f"{DIM}{ITALIC}Thinking...\n{thinking_text}\n...done thinking.{RESET}\n", end="", flush=True)
+                        if answer_text.lstrip():
+                            print(answer_text.lstrip(), end="", flush=True)
+                        answer_text_accum += answer_text
+                        state = "answering"
+                    elif len(buf) > 50 or (len(buf) > 7 and not buf.startswith("<") and not buf.startswith("[")):
+                        state = "answering"
+                        answer_text_accum += buf
+                        print(buf, end="", flush=True)
+
+            elif state == "thinking":
+                combined = thinking_tail + segment
+                close_idx, close_len = _find_think_close(combined)
+                if close_idx is None:
+                    safe_end = max(0, len(combined) - (_THINK_CLOSE_MAX_LEN - 1))
+                    safe = combined[:safe_end]
+                    thinking_tail = combined[safe_end:]
+                    if safe:
+                        thinking_text_accum += safe
+                        print(safe, end="", flush=True)
+                else:
+                    thinking_part = combined[:close_idx]
+                    answer_part = combined[close_idx + close_len:]
+                    if thinking_part:
+                        thinking_text_accum += thinking_part
+                        print(thinking_part, end="", flush=True)
+                    print(f"\n...done thinking.{RESET}\n", end="", flush=True)
+                    thinking_tail = ""
+                    if answer_part.lstrip():
+                        print(answer_part.lstrip(), end="", flush=True)
+                    answer_text_accum += answer_part
+                    state = "answering"
+
+            elif state == "answering":
+                answer_text_accum += segment
+                print(segment, end="", flush=True)
+
+            check_text = thinking_text_accum if state == "thinking" else answer_text_accum
+            if len(check_text) - last_rep_check >= REPETITION_CHECK_INTERVAL:
+                last_rep_check = len(check_text)
+                if _detect_repetition(check_text):
+                    if state == "thinking":
+                        print(f"\n...done thinking.{RESET}")
+                    print(f"\n{DIM}(stopped — repetition detected){RESET}", flush=True)
+                    break
+
+        else:
+            if state == "detect" and buf:
+                print(buf, end="", flush=True)
+            elif state == "thinking":
+                _flush_thinking_tail(thinking_tail)
+                print(f"\n...done thinking.{RESET}", end="", flush=True)
+
+            print(flush=True)
+
+    except KeyboardInterrupt:
+        # Clean up styling on interrupt
+        print(f"{RESET}")
+        if state == "thinking":
+            print(f"{DIM}(interrupted during thinking){RESET}")
+        else:
+            print(f"{DIM}(interrupted){RESET}")
+
+    if verbose and last_result is not None:
+        _print_verbose_stats(last_result)
+
+    return full_text, last_result
+
+
+def _print_verbose_stats(result) -> None:
+    """Print ollama-style generation stats."""
+    prompt_tokens = getattr(result, "prompt_tokens", None)
+    gen_tokens = getattr(result, "generation_tokens", None)
+    prompt_tps = getattr(result, "prompt_tps", None)
+    gen_tps = getattr(result, "generation_tps", None)
+    peak_mem = getattr(result, "peak_memory", None)
+
+    print()
+    if prompt_tokens is not None:
+        print(f"{DIM}prompt eval count:    {prompt_tokens} token(s){RESET}")
+    if prompt_tps is not None:
+        print(f"{DIM}prompt eval rate:     {prompt_tps:.2f} tokens/s{RESET}")
+    if gen_tokens is not None:
+        print(f"{DIM}eval count:           {gen_tokens} token(s){RESET}")
+    if gen_tps is not None:
+        print(f"{DIM}eval rate:            {gen_tps:.2f} tokens/s{RESET}")
+    if peak_mem is not None:
+        print(f"{DIM}peak memory:          {peak_mem:.3f} GB{RESET}")
+
+
+def _run_lm(model: dict, prompt: str | None, verbose: bool = False, thinking: bool = True, max_tokens: int = 2048, repetition_penalty: float = 0.0, repetition_context_size: int = 256, temperature: float = 0.0) -> None:
+    """Run mlx-lm in chat or generate mode."""
+    model_path = model["path"]
+
+    if prompt:
+        # One-shot generate using Python API (streaming)
+        try:
+            from mlx_lm import load as lm_load, stream_generate as lm_stream
+            from mlx_lm.sample_utils import make_logits_processors, make_sampler
+        except ImportError:
+            _die("mlx-lm is not installed.\n  pip install mlx-lm")
+
+        lm_model, tokenizer = lm_load(model_path)
+        messages = [{"role": "user", "content": prompt}]
+        formatted, thinking_enabled = _apply_chat_template(
+            tokenizer, messages, thinking,
+            add_generation_prompt=True, tokenize=False,
+        )
+        gen_kwargs = dict(max_tokens=max_tokens or 2**31 - 1)
+        if temperature > 0:
+            gen_kwargs["sampler"] = make_sampler(temp=temperature)
+        if repetition_penalty and repetition_penalty > 0:
+            gen_kwargs["logits_processors"] = make_logits_processors(
+                repetition_penalty=repetition_penalty,
+                repetition_context_size=repetition_context_size,
+            )
+        token_iter = lm_stream(
+            lm_model, tokenizer, prompt=formatted,
+            **gen_kwargs,
+        )
+        _stream_response(token_iter, verbose=verbose, thinking=thinking_enabled)
+    else:
+        # Interactive chat
+        _print_model_header(model, "lm")
+        _run_lm_repl(model_path, verbose=verbose, thinking=thinking, max_tokens=max_tokens,
+                     repetition_penalty=repetition_penalty,
+                     repetition_context_size=repetition_context_size,
+                     temperature=temperature)
+
+
+def _run_vlm(model: dict, prompt: str | None, verbose: bool = False, thinking: bool = True, max_tokens: int = 2048, repetition_penalty: float = 0.0, repetition_context_size: int = 256, temperature: float = 0.0) -> None:
+    """Run mlx-vlm in generate or chat_ui mode."""
+    model_path = model["path"]
+
+    if prompt:
+        # One-shot generate using Python API (streaming)
+        try:
+            from mlx_vlm import load as vlm_load
+            from mlx_vlm import stream_generate as vlm_stream
+        except ImportError:
+            _die("mlx-vlm is not installed.\n  pip install mlx-vlm")
+
+        vlm_model, processor = vlm_load(model_path)
+        messages = [{"role": "user", "content": prompt}]
+        formatted, thinking_enabled = _apply_chat_template(
+            processor, messages, thinking,
+            add_generation_prompt=True, tokenize=False,
+        )
+        gen_kwargs = dict(image=None, max_tokens=max_tokens or 2**31 - 1)
+        if temperature > 0:
+            gen_kwargs["temperature"] = temperature
+        if repetition_penalty and repetition_penalty > 0:
+            gen_kwargs["repetition_penalty"] = repetition_penalty
+            gen_kwargs["repetition_context_size"] = repetition_context_size
+        token_iter = vlm_stream(
+            vlm_model, processor, formatted,
+            **gen_kwargs,
+        )
+        _stream_response(token_iter, verbose=verbose, thinking=thinking_enabled)
+    else:
+        # mlx-vlm has no terminal REPL — implement a minimal one
+        _print_model_header(model, "vlm")
+        _run_vlm_repl(model_path, verbose=verbose, thinking=thinking, max_tokens=max_tokens,
+                      repetition_penalty=repetition_penalty,
+                      repetition_context_size=repetition_context_size,
+                      temperature=temperature)
+
+
+class _ReplSettings:
+    """Mutable REPL settings that slash commands can modify."""
+    def __init__(self, verbose, thinking, max_tokens, temperature, repetition_penalty, repetition_context_size):
+        self.verbose = verbose
+        self.thinking = thinking
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.repetition_penalty = repetition_penalty
+        self.repetition_context_size = repetition_context_size
+
+
+def _handle_slash_command(user_input: str, history: list, settings: _ReplSettings,
+                          load_model_fn=None) -> str:
+    """Handle slash commands in the REPL.
+
+    Returns:
+      "break" — exit the REPL
+      "continue" — command handled, skip to next input
+      "chat" — not a slash command, proceed with chat
+    """
+    parts = user_input.strip().split(None, 1)
+    cmd_name = parts[0].lower() if parts else ""
+    cmd_arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd_name in ("/bye", "/exit", "/quit"):
+        print(f"{DIM}Bye.{RESET}")
+        return "break"
+
+    if cmd_name == "/clear":
+        history.clear()
+        print(f"{DIM}Context cleared.{RESET}")
+        return "continue"
+
+    if cmd_name == "/help":
+        print(f"""
+{BOLD}Slash commands:{RESET}
+  {BOLD}/clear{RESET}                  Clear conversation history
+  {BOLD}/verbose{RESET}                Toggle verbose stats on/off
+  {BOLD}/think{RESET}                  Toggle thinking on/off
+  {BOLD}/temp{RESET} {DIM}[value]{RESET}            Show or set temperature (0.0 = greedy)
+  {BOLD}/max-tokens{RESET} {DIM}[value]{RESET}      Show or set max tokens
+  {BOLD}/repeat-penalty{RESET} {DIM}[value]{RESET}  Show or set repetition penalty
+  {BOLD}/repeat-context{RESET} {DIM}[value]{RESET}  Show or set repetition context size
+  {BOLD}/model{RESET} {DIM}[name]{RESET}            Show current model or switch to another
+  {BOLD}/settings{RESET}               Show all current settings
+  {BOLD}/bye{RESET}                    Exit the REPL
+  {BOLD}/help{RESET}                   Show this help
+  {BOLD}!command{RESET}                Run a shell command
+""")
+        return "continue"
+
+    if cmd_name == "/verbose":
+        settings.verbose = not settings.verbose
+        state = f"{GREEN}on{RESET}" if settings.verbose else f"{DIM}off{RESET}"
+        print(f"Verbose: {state}")
+        return "continue"
+
+    if cmd_name == "/think":
+        settings.thinking = not settings.thinking
+        state = f"{GREEN}on{RESET}" if settings.thinking else f"{DIM}off{RESET}"
+        print(f"Thinking: {state}")
+        return "continue"
+
+    if cmd_name == "/temp":
+        if cmd_arg:
+            try:
+                settings.temperature = float(cmd_arg)
+                print(f"Temperature: {BOLD}{settings.temperature}{RESET}")
+            except ValueError:
+                print(f"{RED}Invalid temperature: {cmd_arg}{RESET}")
+        else:
+            print(f"Temperature: {BOLD}{settings.temperature}{RESET}")
+        return "continue"
+
+    if cmd_name == "/max-tokens":
+        if cmd_arg:
+            try:
+                settings.max_tokens = int(cmd_arg)
+                display = "unlimited" if settings.max_tokens == 0 else str(settings.max_tokens)
+                print(f"Max tokens: {BOLD}{display}{RESET}")
+            except ValueError:
+                print(f"{RED}Invalid value: {cmd_arg}{RESET}")
+        else:
+            display = "unlimited" if settings.max_tokens == 0 else str(settings.max_tokens)
+            print(f"Max tokens: {BOLD}{display}{RESET}")
+        return "continue"
+
+    if cmd_name == "/repeat-penalty":
+        if cmd_arg:
+            try:
+                settings.repetition_penalty = float(cmd_arg)
+                print(f"Repetition penalty: {BOLD}{settings.repetition_penalty}{RESET}")
+            except ValueError:
+                print(f"{RED}Invalid value: {cmd_arg}{RESET}")
+        else:
+            print(f"Repetition penalty: {BOLD}{settings.repetition_penalty}{RESET}")
+        return "continue"
+
+    if cmd_name == "/repeat-context":
+        if cmd_arg:
+            try:
+                settings.repetition_context_size = int(cmd_arg)
+                print(f"Repetition context: {BOLD}{settings.repetition_context_size}{RESET}")
+            except ValueError:
+                print(f"{RED}Invalid value: {cmd_arg}{RESET}")
+        else:
+            print(f"Repetition context: {BOLD}{settings.repetition_context_size}{RESET}")
+        return "continue"
+
+    if cmd_name == "/model":
+        if load_model_fn:
+            load_model_fn(cmd_arg)
+        else:
+            print(f"{RED}Model switching not available.{RESET}")
+        return "continue"
+
+    if cmd_name == "/settings":
+        think_state = f"{GREEN}on{RESET}" if settings.thinking else f"{DIM}off{RESET}"
+        verbose_state = f"{GREEN}on{RESET}" if settings.verbose else f"{DIM}off{RESET}"
+        print(f"  Thinking:           {think_state}")
+        print(f"  Verbose:            {verbose_state}")
+        print(f"  Temperature:        {BOLD}{settings.temperature}{RESET}")
+        mt_display = "unlimited" if settings.max_tokens == 0 else str(settings.max_tokens)
+        print(f"  Max tokens:         {BOLD}{mt_display}{RESET}")
+        print(f"  Repetition penalty: {BOLD}{settings.repetition_penalty}{RESET}")
+        print(f"  Repetition context: {BOLD}{settings.repetition_context_size}{RESET}")
+        return "continue"
+
+    if cmd_name.startswith("/"):
+        print(f"{RED}Unknown command: {cmd_name}{RESET} — type /help for available commands")
+        return "continue"
+
+    return "chat"
+
+
+def _run_lm_repl(model_path: str, verbose: bool = False, thinking: bool = True, max_tokens: int = 2048,
+                  repetition_penalty: float = 0.0, repetition_context_size: int = 256,
+                  temperature: float = 0.0) -> None:
+    """Minimal interactive REPL for mlx-lm using its Python API."""
+    try:
+        from mlx_lm import load as lm_load, stream_generate as lm_stream
+        from mlx_lm.sample_utils import make_logits_processors, make_sampler
+    except ImportError:
+        _die(
+            "mlx-lm is not installed.\n"
+            "  pip install mlx-lm"
+        )
+
+    try:
+        import readline  # noqa: F401 — enables arrow-key history in input()
+    except ImportError:
+        pass
+
+    settings = _ReplSettings(verbose, thinking, max_tokens, temperature,
+                             repetition_penalty, repetition_context_size)
+
+    print(f"{DIM}Loading model…{RESET}")
+    model, tokenizer = lm_load(model_path)
+    current_model_name = model_path.split("/")[-2] if "/" in model_path else model_path
+    print(f"{GREEN}Ready.{RESET}  Type your message, or /help for commands.\n")
+
+    history = []
+
+    def _load_model(name: str):
+        nonlocal model, tokenizer, current_model_name
+        if not name:
+            print(f"  Model: {BOLD}{current_model_name}{RESET}")
+            return
+        models = _find_mlx_models()
+        m = _resolve_model(name, models)
+        if m is None:
+            print(f"{RED}Model '{name}' not found. Run 'mlx list' to see available models.{RESET}")
+            return
+        config = _config_load()
+        saved_type = config.get("type_overrides", {}).get(m["name"])
+        is_vlm = (saved_type == "vlm") if saved_type is not None else m["vlm"]
+        if is_vlm:
+            print(f"{RED}'{m['name']}' is a VLM — can't load in LM REPL. Restart with: mlx run {name}{RESET}")
+            return
+        print(f"{DIM}Loading {m['name']}…{RESET}")
+        model, tokenizer = lm_load(m["path"])
+        current_model_name = m["name"]
+        history.clear()
+        print(f"{GREEN}Switched to {m['name']}.{RESET} Context cleared.")
+
+    while True:
+        try:
+            mode, user_input = _repl_input()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{DIM}Bye.{RESET}")
+            break
+
+        if not user_input:
+            continue
+
+        if mode == "shell":
+            _run_shell_command(user_input, history)
+            continue
+
+        result = _handle_slash_command(user_input, history, settings, _load_model)
+        if result == "break":
+            break
+        if result == "continue":
+            continue
+
+        history.append({"role": "user", "content": user_input})
+
+        formatted, thinking_enabled = _apply_chat_template(
+            tokenizer, history, settings.thinking,
+            add_generation_prompt=True, tokenize=False,
+        )
+
+        print()
+        gen_kwargs = dict(max_tokens=settings.max_tokens or 2**31 - 1)
+        if settings.temperature > 0:
+            gen_kwargs["sampler"] = make_sampler(temp=settings.temperature)
+        if settings.repetition_penalty and settings.repetition_penalty > 0:
+            gen_kwargs["logits_processors"] = make_logits_processors(
+                repetition_penalty=settings.repetition_penalty,
+                repetition_context_size=settings.repetition_context_size,
+            )
+        token_iter = lm_stream(
+            model, tokenizer, prompt=formatted,
+            **gen_kwargs,
+        )
+        full_text, last_result = _stream_response(token_iter, thinking=thinking_enabled)
+        print()
+
+        if settings.verbose and last_result is not None:
+            _print_verbose_stats(last_result)
+
+        if full_text:
+            history.append({"role": "assistant", "content": full_text})
+        else:
+            history.pop()
+
+
+def _run_vlm_repl(model_path: str, verbose: bool = False, thinking: bool = True, max_tokens: int = 2048,
+                   repetition_penalty: float = 0.0, repetition_context_size: int = 256,
+                   temperature: float = 0.0) -> None:
+    """Minimal interactive REPL for mlx-vlm using its Python API."""
+    try:
+        from mlx_vlm import load
+        from mlx_vlm import stream_generate as vlm_stream
+    except ImportError:
+        _die(
+            "mlx-vlm is not installed.\n"
+            "  pip install mlx-vlm"
+        )
+
+    try:
+        import readline  # noqa: F401 — enables arrow-key history in input()
+    except ImportError:
+        pass
+
+    settings = _ReplSettings(verbose, thinking, max_tokens, temperature,
+                             repetition_penalty, repetition_context_size)
+
+    print(f"{DIM}Loading model…{RESET}")
+    model, processor = load(model_path)
+    current_model_name = model_path.split("/")[-2] if "/" in model_path else model_path
+    print(f"{GREEN}Ready.{RESET}  Type your message, or /help for commands.\n")
+
+    history = []
+
+    def _load_model(name: str):
+        nonlocal model, processor, current_model_name
+        if not name:
+            print(f"  Model: {BOLD}{current_model_name}{RESET}")
+            return
+        models = _find_mlx_models()
+        m = _resolve_model(name, models)
+        if m is None:
+            print(f"{RED}Model '{name}' not found. Run 'mlx list' to see available models.{RESET}")
+            return
+        config = _config_load()
+        saved_type = config.get("type_overrides", {}).get(m["name"])
+        is_vlm = (saved_type == "vlm") if saved_type is not None else m["vlm"]
+        if not is_vlm:
+            print(f"{RED}'{m['name']}' is an LM — can't load in VLM REPL. Restart with: mlx run {name}{RESET}")
+            return
+        print(f"{DIM}Loading {m['name']}…{RESET}")
+        model, processor = load(m["path"])
+        current_model_name = m["name"]
+        history.clear()
+        print(f"{GREEN}Switched to {m['name']}.{RESET} Context cleared.")
+
+    while True:
+        try:
+            mode, user_input = _repl_input()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{DIM}Bye.{RESET}")
+            break
+
+        if not user_input:
+            continue
+
+        if mode == "shell":
+            _run_shell_command(user_input, history)
+            continue
+
+        result = _handle_slash_command(user_input, history, settings, _load_model)
+        if result == "break":
+            break
+        if result == "continue":
+            continue
+
+        history.append({"role": "user", "content": user_input})
+
+        formatted, thinking_enabled = _apply_chat_template(
+            processor, history, settings.thinking,
+            add_generation_prompt=True, tokenize=False,
+        )
+
+        print()
+        gen_kwargs = dict(image=None, max_tokens=settings.max_tokens or 2**31 - 1)
+        if settings.temperature > 0:
+            gen_kwargs["temperature"] = settings.temperature
+        if settings.repetition_penalty and settings.repetition_penalty > 0:
+            gen_kwargs["repetition_penalty"] = settings.repetition_penalty
+            gen_kwargs["repetition_context_size"] = settings.repetition_context_size
+        token_iter = vlm_stream(
+            model, processor, formatted,
+            **gen_kwargs,
+        )
+        full_text, last_result = _stream_response(token_iter, thinking=thinking_enabled)
+        print()
+
+        if settings.verbose and last_result is not None:
+            _print_verbose_stats(last_result)
+
+        if full_text:
+            history.append({"role": "assistant", "content": full_text})
+        else:
+            history.pop()
+
+
+def _repl_input() -> tuple[str, str]:
+    """REPL input with shell mode via '!' prefix.
+
+    Returns (mode, text) where mode is "chat" or "shell".
+
+    If the input starts with '!', everything after it is treated as a shell command.
+    Uses readline for full line editing (arrow keys, history, wrapping).
+    """
+    prompt_chat = f"{BOLD}>{RESET} "
+
+    try:
+        text = input(prompt_chat)
+    except EOFError:
+        raise
+
+    text = text.strip()
+    if text.startswith("!"):
+        return "shell", text[1:].strip()
+    return "chat", text
+
+
+def _run_shell_command(cmd: str, history: list) -> None:
+    """Run a shell command, display output in gray, add to chat history."""
+    try:
+        result = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=30,
+        )
+        output = result.stdout
+        if result.stderr:
+            output += result.stderr
+        output = output.rstrip()
+    except subprocess.TimeoutExpired:
+        output = "(command timed out after 30s)"
+    except Exception as e:
+        output = f"(error: {e})"
+
+    if output:
+        print(f"{DIM}{output}{RESET}")
+    else:
+        print(f"{DIM}(no output){RESET}")
+
+    context_msg = f"[Shell command: {cmd}]\n{output}" if output else f"[Shell command: {cmd}]\n(no output)"
+    history.append({"role": "user", "content": context_msg})
+
+
+def _print_model_header(model: dict, kind: str) -> None:
+    tag = _quant_tag(model["name"])
+    tag_str = f"  {DIM}[{tag}]{RESET}" if tag else ""
+    type_str = f"{CYAN}vlm{RESET}" if kind == "vlm" else f"{DIM}lm{RESET}"
+    print(f"\n{BOLD}{model['name']}{RESET}{tag_str}  {type_str}  {DIM}{model['size']}{RESET}\n")
+
+
+def _print_chat_help() -> None:
+    print(f"{DIM}Type /bye or Ctrl-C to exit, /clear to reset context.{RESET}\n")
+
+
+def cmd_set(args) -> None:
+    config = _config_load()
+
+    if args.key is None:
+        # Show all settings
+        if not config:
+            print("No settings configured.")
+            return
+        for k, v in sorted(config.items()):
+            if k == "type_overrides" and isinstance(v, dict):
+                if v:
+                    print(f"  {BOLD}type overrides:{RESET}")
+                    for model_name, typ in sorted(v.items()):
+                        print(f"    {model_name} = {typ}")
+            else:
+                print(f"  {BOLD}{k}{RESET} = {v}")
+        return
+
+    key = args.key
+    value = args.value
+
+    if key == "default":
+        if value is None:
+            cur = config.get("default")
+            if cur:
+                print(f"  {BOLD}default{RESET} = {cur}")
+            else:
+                print("No default model set. Usage: mlx set default <model>")
+            return
+        # Resolve the model to verify it exists
+        models = _find_mlx_models()
+        model = _resolve_model(value, models)
+        if model is None:
+            _die(f"model '{value}' not found. Run 'mlx list' to see available models.")
+        config["default"] = model["name"]
+        _config_save(config)
+        print(f"Default model set to {BOLD}{model['name']}{RESET}")
+
+    elif key == "type":
+        if value is None:
+            # Show all type overrides
+            overrides = config.get("type_overrides", {})
+            if not overrides:
+                print("No type overrides set. Usage: mlx set type <model> lm|vlm|auto")
+                return
+            name_w = max(len(n) for n in overrides)
+            print(f"\n{BOLD}{'MODEL':<{name_w}}  TYPE{RESET}")
+            print("─" * (name_w + 8))
+            for model_name, typ in sorted(overrides.items()):
+                print(f"{model_name:<{name_w}}  {typ}")
+            print()
+            return
+
+        # value = model name, extra = lm/vlm/auto
+        type_val = args.extra
+        if type_val is None:
+            _die("usage: mlx set type <model> lm|vlm|auto")
+
+        type_val = type_val.lower()
+        if type_val not in ("lm", "vlm", "auto"):
+            _die(f"invalid type '{type_val}'. Must be lm, vlm, or auto.")
+
+        # Resolve model
+        models = _find_mlx_models()
+        model = _resolve_model(value, models)
+        if model is None:
+            _die(f"model '{value}' not found. Run 'mlx list' to see available models.")
+
+        overrides = config.get("type_overrides", {})
+        if type_val == "auto":
+            overrides.pop(model["name"], None)
+            config["type_overrides"] = overrides
+            _config_save(config)
+            print(f"Cleared type override for {BOLD}{model['name']}{RESET} (back to auto-detect)")
+        else:
+            overrides[model["name"]] = type_val
+            config["type_overrides"] = overrides
+            _config_save(config)
+            print(f"Set {BOLD}{model['name']}{RESET} to always use {BOLD}{type_val}{RESET}")
+
+    else:
+        _die(f"unknown setting '{key}'. Available: default, type")
+
+
+class _MarkdownRenderer:
+    """Line-buffered streaming markdown-to-ANSI renderer.
+
+    Feed it characters/segments with .feed(text).
+    Call .flush() when the stream is done.
+
+    Supports: headings, code blocks, inline code, bold, italic, bold+italic,
+    strikethrough, underline, links, images, blockquotes (nested), ordered and
+    unordered lists (nested), task lists, tables, horizontal rules, footnotes.
+    """
+
+    def __init__(self):
+        self._line_buf = ""
+        self._in_code_block = False
+        self._code_lang = ""
+        self._table_rows: list[list[str]] = []  # buffered table rows
+        self._table_is_header_next = True  # first row is header
+
+    def feed(self, text: str) -> None:
+        """Accept a chunk of text, render complete lines immediately."""
+        self._line_buf += text
+        while "\n" in self._line_buf:
+            line, self._line_buf = self._line_buf.split("\n", 1)
+            self._render_line(line)
+
+    def flush(self) -> None:
+        """Render any remaining partial line."""
+        self._flush_table()
+        if self._line_buf:
+            self._render_line(self._line_buf)
+            self._line_buf = ""
+        if self._in_code_block:
+            print(RESET, end="", flush=True)
+            self._in_code_block = False
+
+    # ── table buffering ──────────────────────────────────────────────────
+
+    def _is_table_separator(self, line: str) -> bool:
+        """Check if line is a table separator like |---|---|."""
+        return bool(re.match(r"^\s*\|[\s\-:|]+\|\s*$", line))
+
+    def _parse_table_row(self, line: str) -> list[str] | None:
+        """Parse a table row into cells. Returns None if not a table row."""
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            return None
+        # Split by | and strip outer empties
+        cells = stripped.split("|")
+        # Remove first and last empty strings from leading/trailing |
+        if cells and cells[0].strip() == "":
+            cells = cells[1:]
+        if cells and cells[-1].strip() == "":
+            cells = cells[:-1]
+        if not cells:
+            return None
+        return [c.strip() for c in cells]
+
+    def _flush_table(self) -> None:
+        """Render buffered table rows with aligned columns."""
+        if not self._table_rows:
+            return
+
+        # Calculate column widths (based on raw text, not ANSI)
+        num_cols = max(len(row) for row in self._table_rows)
+        col_widths = [0] * num_cols
+        for row in self._table_rows:
+            for i, cell in enumerate(row):
+                col_widths[i] = max(col_widths[i], len(cell))
+
+        # Render each row
+        for row_idx, row in enumerate(self._table_rows):
+            cells_fmt = []
+            for i in range(num_cols):
+                cell = row[i] if i < len(row) else ""
+                padded = cell.ljust(col_widths[i])
+                if row_idx == 0:
+                    cells_fmt.append(f"{BOLD}{self._inline(padded)}{RESET}")
+                else:
+                    cells_fmt.append(self._inline(padded))
+            line_out = f"  {DIM}│{RESET} " + f" {DIM}│{RESET} ".join(cells_fmt) + f" {DIM}│{RESET}"
+            print(line_out, flush=True)
+            # Separator after header
+            if row_idx == 0:
+                sep_parts = [f"{'─' * (w + 2)}" for w in col_widths]
+                print(f"  {DIM}├{'┼'.join(sep_parts)}┤{RESET}", flush=True)
+
+        self._table_rows = []
+        self._table_is_header_next = True
+
+    # ── line rendering ───────────────────────────────────────────────────
+
+    def _render_line(self, line: str) -> None:
+        stripped = line.strip()
+
+        # Code block fences
+        if stripped.startswith("```"):
+            self._flush_table()
+            if not self._in_code_block:
+                self._in_code_block = True
+                self._code_lang = stripped[3:].strip()
+                lang_label = f" {DIM}{self._code_lang}{RESET}" if self._code_lang else ""
+                print(f"{DIM}{'─' * 40}{lang_label}{RESET}", flush=True)
+            else:
+                self._in_code_block = False
+                self._code_lang = ""
+                print(f"{DIM}{'─' * 40}{RESET}", flush=True)
+            return
+
+        if self._in_code_block:
+            print(f"{GREEN}{line}{RESET}", flush=True)
+            return
+
+        # Table rows — buffer them for aligned rendering
+        if stripped.startswith("|"):
+            if self._is_table_separator(stripped):
+                return  # skip separator, we draw our own
+            cells = self._parse_table_row(stripped)
+            if cells is not None:
+                self._table_rows.append(cells)
+                return
+
+        # If we had buffered table rows and this line isn't a table, flush
+        self._flush_table()
+
+        # Headings
+        m = re.match(r"^(#{1,6})\s+(.*)", line)
+        if m:
+            level = len(m.group(1))
+            text = m.group(2)
+            if level == 1:
+                print(f"\n{BOLD}{UNDERLINE}{self._inline(text)}{RESET}", flush=True)
+            elif level == 2:
+                print(f"\n{BOLD}{self._inline(text)}{RESET}", flush=True)
+            else:
+                print(f"{BOLD}{self._inline(text)}{RESET}", flush=True)
+            return
+
+        # Horizontal rules
+        if re.match(r"^[-*_]{3,}\s*$", stripped):
+            print(f"{DIM}{'─' * 40}{RESET}", flush=True)
+            return
+
+        # Task list items (must come before unordered list)
+        m = re.match(r"^(\s*)[*\-+]\s+\[([ xX])\]\s+(.*)", line)
+        if m:
+            indent = m.group(1)
+            checked = m.group(2).lower() == "x"
+            content = m.group(3)
+            mark = f"{GREEN}✓{RESET}" if checked else f"{DIM}○{RESET}"
+            fmt_content = self._inline(content)
+            if checked:
+                fmt_content = f"{DIM}{STRIKE}{content}{RESET}"
+            print(f"{indent}{mark} {fmt_content}", flush=True)
+            return
+
+        # Unordered list items
+        m = re.match(r"^(\s*)[*\-+]\s+(.*)", line)
+        if m:
+            indent = m.group(1)
+            content = m.group(2)
+            # Nested depth → different bullet styles
+            depth = len(indent) // 2
+            bullets = ["•", "◦", "▪"]
+            bullet = bullets[depth % len(bullets)]
+            print(f"{indent}{DIM}{bullet}{RESET} {self._inline(content)}", flush=True)
+            return
+
+        # Ordered list items
+        m = re.match(r"^(\s*)(\d+)[.)]\s+(.*)", line)
+        if m:
+            indent = m.group(1)
+            num = m.group(2)
+            content = m.group(3)
+            print(f"{indent}{DIM}{num}.{RESET} {self._inline(content)}", flush=True)
+            return
+
+        # Blockquotes (supports nested >>> )
+        m = re.match(r"^(>+)\s?(.*)", line)
+        if m:
+            depth = len(m.group(1))
+            content = m.group(2)
+            prefix = f"{DIM}│{RESET} " * depth
+            print(f"{prefix}{ITALIC}{self._inline(content)}{RESET}", flush=True)
+            return
+
+        # Regular line with inline formatting
+        print(self._inline(line), flush=True)
+
+    def _inline(self, text: str) -> str:
+        """Apply inline markdown formatting."""
+        # Inline code (must come before bold/italic to avoid conflicts)
+        text = re.sub(r"`([^`]+)`", rf"{CYAN}\1{RESET}", text)
+        # Images ![alt](url) → [alt] dimmed
+        text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", rf"{DIM}[image: \1]{RESET}", text)
+        # Links [text](url) → text (underlined) + dim url
+        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", rf"{UNDERLINE}\1{RESET} {DIM}\2{RESET}", text)
+        # Bold+italic ***text*** or ___text___
+        text = re.sub(r"\*\*\*(.+?)\*\*\*", rf"{BOLD}{ITALIC}\1{RESET}", text)
+        text = re.sub(r"___(.+?)___", rf"{BOLD}{ITALIC}\1{RESET}", text)
+        # Bold
+        text = re.sub(r"\*\*(.+?)\*\*", rf"{BOLD}\1{RESET}", text)
+        text = re.sub(r"__(.+?)__", rf"{BOLD}\1{RESET}", text)
+        # Italic
+        text = re.sub(r"\*(.+?)\*", rf"{ITALIC}\1{RESET}", text)
+        text = re.sub(r"(?<!\w)_(.+?)_(?!\w)", rf"{ITALIC}\1{RESET}", text)
+        # Strikethrough
+        text = re.sub(r"~~(.+?)~~", rf"{STRIKE}\1{RESET}", text)
+        # Footnote references [^1]
+        text = re.sub(r"\[\^(\w+)\]", rf"{DIM}[{RESET}{CYAN}\1{RESET}{DIM}]{RESET}", text)
+        # Highlight ==text==
+        text = re.sub(r"==(.+?)==", rf"{YELLOW}\1{RESET}", text)
+        return text
+
+
+def _stream_response_quiet(token_iter, thinking: bool = False):
+    """Stream tokens, showing only the answer. Thinking is hidden behind a fun animation.
+
+    Supports both <think>...</think> and [THINK]...[/THINK] formats.
+    The animation cycles through vowels: Thinking. -> Thunking.. -> Thonking... -> etc.
+    Returns (full_text, last_result).
+    """
+    VOWELS = ["i", "u", "o", "a", "e"]
+    REPETITION_CHECK_INTERVAL = 200
+
+    renderer = _MarkdownRenderer()
+
+    if thinking:
+        state = "thinking"
+        vowel_idx = 0
+        dots = 1
+        word = f"Th{VOWELS[vowel_idx]}nking" + "." * dots
+        print(f"\r{DIM}{ITALIC}{word}{RESET}", end="", flush=True)
+    else:
+        state = "detect"
+    buf = ""
+    full_text = ""
+    answer_text_accum = ""
+    thinking_text_accum = ""
+    last_result = None
+    last_rep_check = 0
+    thinking_tail = ""
+    think_char_count = 0
+    vowel_idx = 0
+    dots = 1
+
+    def _update_thinking_spinner():
+        nonlocal vowel_idx, dots
+        word = f"Th{VOWELS[vowel_idx % len(VOWELS)]}nking" + "." * dots
+        print(f"\r{DIM}{ITALIC}{word}{RESET}   ", end="", flush=True)
+        vowel_idx += 1
+        dots = (dots % 3) + 1
+
+    def _clear_spinner():
+        print(f"\r{'':20}\r", end="", flush=True)
+
+    def _emit(text: str) -> None:
+        renderer.feed(text)
+
+    try:
+        for result in token_iter:
+            last_result = result
+            segment = result.text if hasattr(result, "text") else str(result)
+            full_text += segment
+
+            if "<|" in segment:
+                segment = re.sub(r"<\|[A-Z_]+\|>", "", segment)
+                if not segment:
+                    continue
+
+            if state == "detect":
+                buf += segment
+                open_idx, open_len = _find_think_open(buf)
+                if open_idx == 0 and open_len is not None:
+                    state = "thinking"
+                    remainder = buf[open_len:]
+                    vowel_idx = 0
+                    dots = 1
+                    _update_thinking_spinner()
+                    if remainder:
+                        close_idx, close_len = _find_think_close(remainder)
+                        if close_idx is not None:
+                            _clear_spinner()
+                            answer_text = remainder[close_idx + close_len:]
+                            if answer_text.lstrip():
+                                _emit(answer_text.lstrip())
+                            answer_text_accum += answer_text
+                            state = "answering"
+                        else:
+                            thinking_text_accum += remainder
+                            think_char_count += len(remainder)
+                else:
+                    close_idx, close_len = _find_think_close(buf)
+                    if close_idx is not None:
+                        answer_text = buf[close_idx + close_len:]
+                        _clear_spinner()
+                        if answer_text.lstrip():
+                            _emit(answer_text.lstrip())
+                        answer_text_accum += answer_text
+                        state = "answering"
+                    elif len(buf) > 50 or (len(buf) > 7 and not buf.startswith("<") and not buf.startswith("[")):
+                        state = "answering"
+                        answer_text_accum += buf
+                        _emit(buf)
+
+            elif state == "thinking":
+                combined = thinking_tail + segment
+                close_idx, close_len = _find_think_close(combined)
+                if close_idx is None:
+                    safe_end = max(0, len(combined) - (_THINK_CLOSE_MAX_LEN - 1))
+                    safe = combined[:safe_end]
+                    thinking_tail = combined[safe_end:]
+                    thinking_text_accum += safe
+                    think_char_count += len(safe)
+                    if think_char_count >= 40:
+                        think_char_count = 0
+                        _update_thinking_spinner()
+                else:
+                    thinking_text_accum += combined[:close_idx]
+                    answer_part = combined[close_idx + close_len:]
+                    thinking_tail = ""
+                    _clear_spinner()
+                    if answer_part.lstrip():
+                        _emit(answer_part.lstrip())
+                    answer_text_accum += answer_part
+                    state = "answering"
+
+            elif state == "answering":
+                answer_text_accum += segment
+                _emit(segment)
+
+            check_text = thinking_text_accum if state == "thinking" else answer_text_accum
+            if len(check_text) - last_rep_check >= REPETITION_CHECK_INTERVAL:
+                last_rep_check = len(check_text)
+                if _detect_repetition(check_text):
+                    if state == "thinking":
+                        _clear_spinner()
+                    renderer.flush()
+                    print(f"\n{DIM}(stopped — repetition detected){RESET}", flush=True)
+                    break
+        else:
+            if state == "detect" and buf:
+                _emit(buf)
+            elif state == "thinking":
+                _clear_spinner()
+                answer, thinking_content = _strip_thinking(full_text)
+                if answer:
+                    _emit(answer)
+                elif thinking_text_accum.strip():
+                    print(f"{DIM}(thinking used all tokens — showing raw thought){RESET}", flush=True)
+                    _emit(thinking_text_accum.strip())
+            renderer.flush()
+            print(flush=True)
+
+    except KeyboardInterrupt:
+        print(f"{RESET}")
+        renderer.flush()
+        print(f"{DIM}(interrupted){RESET}")
+
+    return full_text, last_result
+
+
+QUICK_SYSTEM_PROMPT = (
+    "You are a terminal command generator. "
+    "Respond with ONLY the command, nothing else. "
+    "No explanation, no code fences, no prose. "
+    "If the input is not a question about a command, respond with the closest relevant command."
+)
+
+
+def cmd_quick(prompt: str) -> None:
+    """Quick one-shot: use default model, hide thinking, stream answer, exit."""
+    config = _config_load()
+    default_name = config.get("default")
+    if not default_name:
+        _die(
+            "no default model set.\n"
+            "  Set one with: mlx set default <model>"
+        )
+
+    models = _find_mlx_models()
+    model = _resolve_model(default_name, models)
+    if model is None:
+        _die(f"default model '{default_name}' not found. Run 'mlx list' or change with 'mlx set default <model>'.")
+
+    model_path = model["path"]
+    saved_type = config.get("type_overrides", {}).get(model["name"])
+    use_vlm = (saved_type == "vlm") if saved_type is not None else model["vlm"]
+    messages = [
+        {"role": "system", "content": QUICK_SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+
+    if use_vlm:
+        try:
+            from mlx_vlm import load as vlm_load, stream_generate as vlm_stream
+        except ImportError:
+            _die("mlx-vlm is not installed.\n  pip install mlx-vlm")
+
+        vlm_model, processor = vlm_load(model_path)
+        formatted, thinking_enabled = _apply_chat_template(
+            processor, messages, True,
+            add_generation_prompt=True, tokenize=False,
+        )
+        token_iter = vlm_stream(
+            vlm_model, processor, formatted,
+            image=None, max_tokens=8192,
+            repetition_penalty=1.2, repetition_context_size=256,
+        )
+        _stream_response_quiet(token_iter, thinking=thinking_enabled)
+    else:
+        try:
+            from mlx_lm import load as lm_load, stream_generate as lm_stream
+            from mlx_lm.sample_utils import make_logits_processors, make_sampler
+        except ImportError:
+            _die("mlx-lm is not installed.\n  pip install mlx-lm")
+
+        lm_model, tokenizer = lm_load(model_path)
+        formatted, thinking_enabled = _apply_chat_template(
+            tokenizer, messages, True,
+            add_generation_prompt=True, tokenize=False,
+        )
+        token_iter = lm_stream(
+            lm_model, tokenizer, prompt=formatted,
+            max_tokens=8192,
+            logits_processors=make_logits_processors(
+                repetition_penalty=1.2,
+                repetition_context_size=256,
+            ),
+        )
+        _stream_response_quiet(token_iter, thinking=thinking_enabled)
+
+
+# ── serve command ─────────────────────────────────────────────────────────────
+
+SERVE_PID_FILE = Path.home() / ".cache" / "mlx_wrapper" / "serve.pid"
+SERVE_LOG_DIR = Path.home() / ".cache" / "mlx_wrapper"
+PLIST_LABEL = "com.mlx.serve"
+PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
+
+
+def _serve_is_running() -> tuple[bool, dict | None]:
+    """Check if the server is running via PID file.
+
+    Returns (running, info) where info is a dict with keys:
+    pid, backend, host, port.
+    """
+    if not SERVE_PID_FILE.exists():
+        return False, None
+    try:
+        raw = SERVE_PID_FILE.read_text().strip()
+        # Support JSON format (new) and plain PID (old)
+        try:
+            info = json.loads(raw)
+        except json.JSONDecodeError:
+            info = {"pid": int(raw), "backend": "lm", "host": "127.0.0.1", "port": 8400}
+        pid = info["pid"]
+        os.kill(pid, 0)  # check if process exists
+        return True, info
+    except (ValueError, KeyError, ProcessLookupError, PermissionError):
+        SERVE_PID_FILE.unlink(missing_ok=True)
+        return False, None
+
+
+def _serve_write_pid(backend: str, host: str, port: int) -> None:
+    """Write JSON PID file with server metadata."""
+    SERVE_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    info = {"pid": os.getpid(), "backend": backend, "host": host, "port": port}
+    SERVE_PID_FILE.write_text(json.dumps(info))
+
+
+def cmd_serve(args) -> None:
+    action = args.action or "start"
+
+    if action == "start":
+        _serve_start(args)
+    elif action == "stop":
+        _serve_stop()
+    elif action == "status":
+        _serve_status()
+    elif action == "install":
+        _serve_install(args)
+    elif action == "uninstall":
+        _serve_uninstall()
+
+
+def _serve_start(args) -> None:
+    running, info = _serve_is_running()
+    if running:
+        print(f"{YELLOW}Server already running{RESET} (PID {info['pid']})")
+        return
+
+    host = args.host
+    port = args.port
+    model = getattr(args, "model", None)
+
+    # Resolve model name/alias to HF path if provided
+    resolved_model = None
+    resolved_info = None
+    if model:
+        models = _find_mlx_models()
+        m = _resolve_model(model, models)
+        if m:
+            resolved_model = m["name"]
+            resolved_info = m
+        else:
+            # If it looks like a HF repo, use as-is
+            resolved_model = model if "/" in model else None
+            if not resolved_model:
+                _die(f"model '{model}' not found. Run 'mlx list' to see available models.")
+
+    # Determine backend: type override > auto-detect > default to lm
+    use_vlm = False
+    if resolved_info is not None:
+        config = _config_load()
+        saved_type = config.get("type_overrides", {}).get(resolved_info["name"])
+        use_vlm = (saved_type == "vlm") if saved_type is not None else resolved_info["vlm"]
+
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    try:
+        import mlx.core as mx
+        if mx.metal.is_available():
+            wired_limit = mx.device_info()["max_recommended_working_set_size"]
+            mx.set_wired_limit(wired_limit)
+    except Exception:
+        pass
+
+    backend = "vlm" if use_vlm else "lm"
+    _serve_write_pid(backend, host, port)
+
+    if use_vlm:
+        _serve_start_vlm(host, port, resolved_model)
+    else:
+        _serve_start_lm(host, port, resolved_model)
+
+
+def _serve_start_vlm(host: str, port: int, resolved_model: str | None) -> None:
+    """Start the VLM server using mlx_vlm's FastAPI app via uvicorn."""
+    try:
+        import uvicorn
+        from mlx_vlm.server import app  # noqa: F401 — needed for uvicorn import string
+    except ImportError:
+        _die("mlx-vlm is not installed.\n  pip install mlx-vlm")
+
+    print(f"{GREEN}Starting MLX VLM server on {host}:{port}{RESET}")
+    if resolved_model:
+        print(f"{DIM}Model: {resolved_model} (loaded on first request){RESET}")
+
+    try:
+        # Set default model path so mlx_vlm.server uses it
+        if resolved_model:
+            import mlx_vlm.server as vlm_server_mod
+            # Resolve to local path if available
+            models = _find_mlx_models()
+            m = _resolve_model(resolved_model, models)
+            if m:
+                vlm_server_mod.DEFAULT_MODEL_PATH = m["path"]
+
+        uvicorn.run(app, host=host, port=port, workers=1)
+    except KeyboardInterrupt:
+        print(f"\n{DIM}Server stopped.{RESET}")
+    finally:
+        SERVE_PID_FILE.unlink(missing_ok=True)
+
+
+def _serve_start_lm(host: str, port: int, resolved_model: str | None) -> None:
+    """Start the LM server using mlx_lm's HTTP server."""
+    import argparse as _ap
+    cli_args = _ap.Namespace(
+        model=resolved_model,
+        adapter_path=None,
+        host=host,
+        port=port,
+        draft_model=None,
+        num_draft_tokens=3,
+        trust_remote_code=False,
+        log_level="INFO",
+        chat_template="",
+        use_default_chat_template=False,
+        temp=0.0,
+        top_p=1.0,
+        top_k=0,
+        min_p=0.0,
+        max_tokens=4096,
+        chat_template_args={},
+        decode_concurrency=32,
+        prompt_concurrency=8,
+        pipeline=False,
+    )
+
+    try:
+        from mlx_lm.server import (
+            ModelProvider as _BaseModelProvider,
+            APIHandler as _BaseAPIHandler,
+            _run_http_server,
+            ResponseGenerator as _ResponseGenerator,
+            LRUPromptCache as _LRUPromptCache,
+        )
+
+        class _MlxModelProvider(_BaseModelProvider):
+            """ModelProvider that resolves model names/aliases before loading."""
+            def load(self, model_path, adapter_path=None, draft_model_path=None):
+                # Skip resolution for internal sentinel values
+                if model_path != "default_model":
+                    models = _find_mlx_models()
+                    m = _resolve_model(model_path, models)
+                    if m:
+                        model_path = m["name"]
+                return super().load(model_path, adapter_path, draft_model_path)
+
+        class _MlxAPIHandler(_BaseAPIHandler):
+            """APIHandler with health check at / and /v1."""
+            def do_GET(self):
+                if self.path in ("/", "/v1", "/v1/"):
+                    self._set_completion_headers(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"status": "ok"}')
+                    self.wfile.flush()
+                else:
+                    super().do_GET()
+
+        print(f"{GREEN}Starting MLX LM server on {host}:{port}{RESET}")
+        if resolved_model:
+            print(f"{DIM}Preloading model: {resolved_model}{RESET}")
+
+        provider = _MlxModelProvider(cli_args)
+        _run_http_server(host, port, _ResponseGenerator(provider, _LRUPromptCache()), handler_class=_MlxAPIHandler)
+    except KeyboardInterrupt:
+        print(f"\n{DIM}Server stopped.{RESET}")
+    finally:
+        SERVE_PID_FILE.unlink(missing_ok=True)
+
+
+def _serve_stop() -> None:
+    running, info = _serve_is_running()
+    if not running:
+        print("Server is not running.")
+        return
+    import signal
+    os.kill(info["pid"], signal.SIGTERM)
+    SERVE_PID_FILE.unlink(missing_ok=True)
+    print(f"{GREEN}Server stopped{RESET} (was PID {info['pid']}, {info.get('backend', 'lm')})")
+
+
+def _serve_status() -> None:
+    running, info = _serve_is_running()
+    if running:
+        backend = info.get("backend", "lm").upper()
+        port = info.get("port", 8400)
+        print(f"{GREEN}Running{RESET} — PID {info['pid']}, {backend} backend, port {port}")
+    else:
+        print("Server is not running.")
+
+
+def _serve_install(args) -> None:
+    mlx_path = Path(__file__).resolve()
+    host = args.host
+    port = args.port
+    model = getattr(args, "model", None)
+
+    model_args = ""
+    if model:
+        model_args = f"""
+        <string>--model</string>
+        <string>{model}</string>"""
+
+    plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{PLIST_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{mlx_path}</string>
+        <string>serve</string>
+        <string>start</string>
+        <string>--host</string>
+        <string>{host}</string>
+        <string>--port</string>
+        <string>{port}</string>{model_args}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{SERVE_LOG_DIR}/serve.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>{SERVE_LOG_DIR}/serve.stderr.log</string>
+</dict>
+</plist>
+"""
+
+    PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PLIST_PATH.write_text(plist_content)
+    SERVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    subprocess.run(["launchctl", "load", str(PLIST_PATH)], check=True)
+    print(f"{GREEN}Installed and started{RESET} — {PLIST_PATH}")
+    print(f"  Logs: {SERVE_LOG_DIR}/serve.{{stdout,stderr}}.log")
+
+
+def _serve_uninstall() -> None:
+    if not PLIST_PATH.exists():
+        print("Launch agent not installed.")
+        return
+    subprocess.run(["launchctl", "unload", str(PLIST_PATH)], check=False)
+    PLIST_PATH.unlink(missing_ok=True)
+    SERVE_PID_FILE.unlink(missing_ok=True)
+    print(f"{GREEN}Uninstalled{RESET} — removed {PLIST_PATH}")
+
+
+# ── entry point ───────────────────────────────────────────────────────────────
+
+def main() -> None:
+    # Quick mode: `mlx "some prompt"` — if first arg isn't a known command, treat as prompt
+    known_commands = {"list", "ps", "login", "pull", "rm", "alias", "run", "set", "serve"}
+    if len(sys.argv) == 2 and sys.argv[1] not in known_commands and not sys.argv[1].startswith("-"):
+        cmd_quick(sys.argv[1])
+        return
+
+    parser = argparse.ArgumentParser(
+        prog="mlx",
+        description="Ollama-like wrapper for mlx-lm and mlx-vlm",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+examples:
+  mlx "How do I parse json in python"    quick query with default model
+  mlx set default Qwen3.5-4B             set default model for quick queries
+  mlx list                               list downloaded models
+  mlx ps                                 show loaded models
+  mlx login hf_abc123...                 save HuggingFace token
+  mlx pull mlx-community/Qwen3.5-2B-MLX-4bit    download a model
+  mlx run mlx-community/Llama-3.2-3B-Instruct-4bit  (auto-downloads)
+  mlx run Qwen3.5-4B --type vlm           force vlm backend
+  mlx run some-vlm --type lm              force lm backend (one-time)
+  mlx set type Qwen3.5-4B lm             permanently force lm for a model
+  mlx set type Qwen3.5-4B auto           clear type override
+  mlx run Llama-3.2-3B "explain MLX"    one-shot generate
+  mlx rm Olmo-3-7B                       remove a model and its aliases
+  mlx rm Olmo-3-7B -f                    remove without confirmation
+  mlx alias Llama-3.2-3B llama3         create an alias
+  mlx alias                              list all aliases
+  mlx alias llama3 --rm                  remove an alias
+  mlx serve                              start OpenAI-compatible API server
+  mlx serve --model Qwen3.5-4B           start with model preloaded
+  mlx serve stop                         stop the server
+  mlx serve install                      install as launchd service (auto-start)
+        """,
+    )
+
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    sub.required = True
+
+    # list
+    sub.add_parser("list", help="list downloaded MLX models")
+
+    # ps
+    sub.add_parser("ps", help="list currently loaded models")
+
+    # login
+    login_p = sub.add_parser("login", help="save HuggingFace token for gated model access")
+    login_p.add_argument("token", help="your HuggingFace API token")
+
+    # pull
+    pull_p = sub.add_parser("pull", help="download a model from HuggingFace")
+    pull_p.add_argument("model", help="HuggingFace repo (e.g. mlx-community/Llama-3.2-3B-Instruct-4bit)")
+
+    # rm
+    rm_p = sub.add_parser("rm", help="remove a model, its aliases, and cached files")
+    rm_p.add_argument("model", help="model name or substring")
+    rm_p.add_argument("-f", "--force", action="store_true", help="skip confirmation prompt")
+
+    # set
+    set_p = sub.add_parser("set", help="configure settings (e.g. default model, type)")
+    set_p.add_argument("key", nargs="?", default=None, help="setting name (e.g. 'default', 'type')")
+    set_p.add_argument("value", nargs="?", default=None, help="value to set")
+    set_p.add_argument("extra", nargs="?", default=None, help="extra arg (e.g. lm/vlm/auto for 'set type')")
+
+    # alias
+    alias_p = sub.add_parser("alias", help="create or list model aliases")
+    alias_p.add_argument("model", nargs="?", default=None, help="model name or substring")
+    alias_p.add_argument("alias", nargs="?", default=None, help="alias name to assign")
+    alias_p.add_argument("--rm", action="store_true", help="remove the alias (pass alias name as model arg)")
+
+    # serve
+    serve_p = sub.add_parser("serve", help="start an OpenAI-compatible API server")
+    serve_p.add_argument("action", nargs="?", default="start",
+                         choices=["start", "stop", "status", "install", "uninstall"],
+                         help="action (default: start)")
+    serve_p.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=8400, help="port (default: 8400)")
+    serve_p.add_argument("--model", default=None, help="model to preload at startup")
+
+    # run
+    run_p = sub.add_parser("run", help="run a model")
+    run_p.add_argument("model", help="model name or substring")
+    run_p.add_argument(
+        "prompt", nargs="?", default=None,
+        help="optional prompt — generate and exit instead of interactive chat"
+    )
+    run_p.add_argument(
+        "--type", choices=["lm", "vlm"], default=None,
+        help="force backend: lm or vlm (auto-detected by default)"
+    )
+    run_p.add_argument(
+        "--verbose", action="store_true",
+        help="print generation stats (token counts, speed, memory)"
+    )
+    run_p.add_argument(
+        "--no-think", action="store_true",
+        help="disable thinking/reasoning (enabled by default)"
+    )
+    run_p.add_argument(
+        "--max-tokens", type=int, default=2048,
+        help="max tokens to generate (default: 2048)"
+    )
+    run_p.add_argument(
+        "--temp", type=float, default=0.0,
+        help="sampling temperature (default: 0.0 = greedy)"
+    )
+    run_p.add_argument(
+        "--repeat-penalty", type=float, default=1.2,
+        help="repetition penalty (default: 1.2) — helps prevent thinking spirals"
+    )
+    run_p.add_argument(
+        "--repeat-context", type=int, default=256,
+        help="number of recent tokens to consider for repetition penalty (default: 256)"
+    )
+
+    args = parser.parse_args()
+
+    dispatch = {
+        "list":  cmd_list,
+        "ps":    cmd_ps,
+        "login": cmd_login,
+        "pull":  cmd_pull,
+        "rm":    cmd_rm,
+        "alias": cmd_alias,
+        "set":   cmd_set,
+        "run":   cmd_run,
+        "serve": cmd_serve,
+    }
+    dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
